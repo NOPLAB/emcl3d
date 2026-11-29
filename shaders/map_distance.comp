@@ -26,11 +26,12 @@ void main() {
   uint stack[32];
   uint size = 0;
   uint id = 0;
+  float lower = bound(id, query);
   for (;;) {
-    Node node = nodes[id];
-    if (visit(bound(id, query), best)) {
-      if (node.meta.y != 0) {
-        for (uint block = node.meta.x; block < node.meta.x + node.meta.y; ++block) {
+    if (visit(lower, best)) {
+      uvec4 meta = nodes[id].meta;
+      if (meta.y != 0) {
+        for (uint block = meta.x; block < meta.x + meta.y; ++block) {
           precise vec4 dx = rows[3 * block] - query.x;
           precise vec4 dy = rows[3 * block + 1] - query.y;
           precise vec4 dz = rows[3 * block + 2] - query.z;
@@ -41,16 +42,21 @@ void main() {
           best = min(best, min(min(distance.x, distance.y), min(distance.z, distance.w)));
         }
       } else {
-        uint nearId = node.meta.z, farId = node.meta.w;
+        uint nearId = meta.z, farId = meta.w;
         float a = bound(nearId, query), b = bound(farId, query);
-        if (b < a) { uint swapId = nearId; nearId = farId; farId = swapId; }
-        stack[size++] = farId;
+        if (b < a) {
+          uint swapId = nearId; nearId = farId; farId = swapId;
+          float swapBound = a; a = b; b = swapBound;
+        }
+        if (visit(b, best)) stack[size++] = farId;
         id = nearId;
+        lower = a;
         continue;
       }
     }
     if (size == 0) break;
     id = stack[--size];
+    lower = bound(id, query);
   }
   results[queryId] = best < parameters.limit ? best : uintBitsToFloat(0x7f800000u);
 }
