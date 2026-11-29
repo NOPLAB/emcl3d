@@ -81,10 +81,12 @@ double ParticleFilter::evaluate(const std::vector<Eigen::Vector3d> &points, Filt
   if (gpu) {
     const auto query_started = timings ? detail::SteadyClock::now() : detail::SteadyClock::time_point{};
     queries_.resize(particles_.size() * points.size());
+    // Adjacent GPU lanes traverse nearby parts of the map for the same scan
+    // point under different particle poses.
     #pragma omp parallel for schedule(static) num_threads(config_.num_threads)
-    for (size_t i = 0; i < particles_.size(); ++i) {
-      for (size_t j = 0; j < points.size(); ++j) {
-        auto &query = queries_[i * points.size() + j];
+    for (size_t j = 0; j < points.size(); ++j) {
+      for (size_t i = 0; i < particles_.size(); ++i) {
+        auto &query = queries_[j * particles_.size() + i];
         query.head<3>() = (particles_[i].pose * points[j]).cast<float>();
         query.w() = 0;
       }
@@ -109,10 +111,9 @@ double ParticleFilter::evaluate(const std::vector<Eigen::Vector3d> &points, Filt
           config_.z_random);
     };
     if (gpu) {
-      const size_t first = i * points.size();
       for (size_t j = 0; j < points.size(); ++j)
         // sqrt stays on CPU in float precision, as in the scalar map query.
-        add_distance(std::sqrt(squared_distances_[first + j]));
+        add_distance(std::sqrt(squared_distances_[j * particles_.size() + i]));
     } else {
       for (const auto &point : points)
         add_distance(map_->distance(p.pose * point, squared_limit));
