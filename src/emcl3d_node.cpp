@@ -200,6 +200,8 @@ public:
       });
     setup_global_localization();
     timer_ = create_wall_timer(std::chrono::milliseconds(20), [this]() {
+      observe_clock();
+      process_initial_pose();
       process_cloud();
       process_global_localization();
     });
@@ -215,6 +217,14 @@ public:
   }
 
 private:
+  struct PendingInitialPose {
+    rclcpp::Time stamp;
+    std::string frame;
+    Pose pose;
+    Matrix6 covariance;
+    std::chrono::steady_clock::time_point received;
+  };
+
   struct ObservationPose {
     Pose odom;
     rclcpp::Time stamp;
@@ -608,6 +618,7 @@ private:
       stop_global_localization("CLOCK_RESET", "ROS time moved backwards");
       latest_observation_.reset();
       pending_.reset();
+      pending_initial_pose_.reset();
       last_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
       initial_stamp_ = last_stamp_;
       have_odom_ = false;
@@ -657,17 +668,46 @@ private:
       }
       require(stamp.nanoseconds() > 0 && (stamp - now()).seconds() <= future_tolerance_,
         "initialpose requires a valid, non-future stamp");
-      Pose pose = pose_from_message(message.pose.pose);
+      const Pose pose = pose_from_message(message.pose.pose);
       Matrix6 covariance;
       for (int row = 0; row < 6; ++row) {
         for (int col = 0; col < 6; ++col) {
           covariance(row, col) = message.pose.covariance[6 * row + col];
         }
       }
-      covariance = checked_covariance(covariance);
-      if (message.header.frame_id != map_frame_) {
+      pending_initial_pose_ = PendingInitialPose{
+        stamp, message.header.frame_id, pose, checked_covariance(covariance),
+        std::chrono::steady_clock::now()};
+    } catch (const std::exception & error) {
+      reject_initial_pose(error.what());
+      return;
+    }
+    process_initial_pose();
+  }
+
+  void reject_initial_pose(const std::string & reason)
+  {
+    pending_initial_pose_.reset();
+    status(diagnostic_msgs::msg::DiagnosticStatus::WARN, "Rejected initialpose: " + reason);
+    RCLCPP_WARN(get_logger(), "%s", status_text_.c_str());
+    publish_diagnostics();
+  }
+
+  void process_initial_pose()
+  {
+    if (!pending_initial_pose_) {
+      return;
+    }
+    auto [stamp, frame, pose, covariance, received] = *pending_initial_pose_;
+    const auto waited = std::chrono::steady_clock::now() - received;
+    if (std::chrono::duration<double>(waited).count() >= tf_wait_) {
+      reject_initial_pose("timed out waiting for TF at the requested stamp");
+      return;
+    }
+    try {
+      if (frame != map_frame_) {
         const auto transform = pose_from_transform(tf_buffer_->lookupTransform(
-          map_frame_, message.header.frame_id, stamp, rclcpp::Duration::from_seconds(0.0)));
+          map_frame_, frame, stamp, rclcpp::Duration::from_seconds(0.0)));
         pose = transform * pose;
         Matrix6 rotation = Matrix6::Zero();
         rotation.topLeftCorner<3, 3>() = transform.linear();
@@ -676,6 +716,7 @@ private:
       }
       const auto odom = pose_from_transform(tf_buffer_->lookupTransform(
         odom_frame_, base_frame_, stamp, rclcpp::Duration::from_seconds(0.0)));
+      pending_initial_pose_.reset();
       stop_global_localization("MANUAL_INITIALPOSE", "Manual initial pose takes priority");
       startup_waiting_ = false;
       startup_unlocalized_ = false;
@@ -695,10 +736,11 @@ private:
         "Initial pose accepted; awaiting supported observation");
       publish_estimate(stamp, odom);
       publish_diagnostics();
+    } catch (const tf2::TransformException &) {
+      // The listener may not have received TF for this stamp yet. Retry on the wall timer.
+      return;
     } catch (const std::exception & error) {
-      status(diagnostic_msgs::msg::DiagnosticStatus::WARN,
-        std::string("Rejected initialpose: ") + error.what());
-      RCLCPP_WARN(get_logger(), "%s", status_text_.c_str());
+      reject_initial_pose(error.what());
     }
   }
 
@@ -798,7 +840,6 @@ private:
 
   void process_cloud()
   {
-    observe_clock();
     if (!pending_ || (!filter_usable_ && !startup_unlocalized_ && !global_busy())) {
       return;
     }
@@ -1063,6 +1104,7 @@ private:
   rclcpp::Publisher<std_msgs::msg::Float64>::SharedPtr alpha_pub_;
   rclcpp::Publisher<diagnostic_msgs::msg::DiagnosticArray>::SharedPtr diagnostic_pub_;
   rclcpp::TimerBase::SharedPtr timer_, diagnostic_timer_;
+  std::optional<PendingInitialPose> pending_initial_pose_;
   sensor_msgs::msg::PointCloud2::ConstSharedPtr pending_;
   std::chrono::steady_clock::time_point pending_since_;
   double pending_receive_age_ms_ = 0;
