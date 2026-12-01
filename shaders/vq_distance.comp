@@ -1,0 +1,145 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer BlockIndices { uint indices[]; };
+layout(std430, binding = 1) readonly buffer Geometry { uint data[]; };
+layout(std430, binding = 2) readonly buffer Queries { vec4 queries[]; };
+layout(std430, binding = 3) writeonly buffer Results { float results[]; };
+layout(push_constant) uniform Parameters { uint count; float limit; } parameters;
+
+const float slack = 1.0000019073486328125;
+#define infinity uintBitsToFloat(0x7f800000u)
+vec3 origin;
+float voxel;
+ivec3 cells, blocks;
+int side;
+vec3 query;
+
+float center(int axis, int cell) {
+  return fma(float(cell) + 0.5, voxel, origin[axis]);
+}
+float square(float x) { return x * x; }
+float gap(int axis, int lo, int hi) {
+  float point = query[axis];
+  return square(max(max(center(axis, lo) - point, point - center(axis, hi)), 0.0));
+}
+float blockGap(int axis, int block) {
+  int first = block * side;
+  return gap(axis, first, first + min(side, cells[axis] - first) - 1);
+}
+
+struct NearAxis { int left, right; float leftGap, rightGap; };
+NearAxis nearAxis(int axis, int home) {
+  int right = home + 1;
+  return NearAxis(home, right, blockGap(axis, home),
+                  right < blocks[axis] ? blockGap(axis, right) : infinity);
+}
+bool nextBlock(inout NearAxis iter, int axis, float other, float best,
+               out int block, out float bound) {
+  if (iter.left < 0 && iter.right >= blocks[axis]) return false;
+  bool left = iter.right >= blocks[axis] ||
+              (iter.left >= 0 && iter.leftGap <= iter.rightGap);
+  bound = other + (left ? iter.leftGap : iter.rightGap);
+  if (bound > best * slack) return false;
+  if (left) {
+    block = iter.left--;
+    iter.leftGap = iter.left >= 0 ? blockGap(axis, iter.left) : infinity;
+  } else {
+    block = iter.right++;
+    iter.rightGap = iter.right < blocks[axis] ? blockGap(axis, iter.right) : infinity;
+  }
+  return true;
+}
+
+ivec3 unpackBox(uint word) {
+  return ivec3(word & 255u, (word >> 8) & 255u, word >> 16);
+}
+uint lowBits(int width) {
+  if (width <= 0) return 0;
+  if (width >= 32) return 0xffffffffu;
+  return (1u << width) - 1u;
+}
+uvec2 lowBits64(int width) {
+  return uvec2(lowBits(width), lowBits(width - 32));
+}
+uvec2 occupiedRow(uint pattern, int y, int z) {
+  uint byteIndex = pattern * data[11] + uint(side * (y + side * z)) / 8u;
+  uint bit = (byteIndex % 4u) * 8u + uint(side * (y + side * z)) % 8u;
+  uint word = data[12] + byteIndex / 4u;
+  uint low = data[word] >> bit;
+  uint high = 0;
+  if (bit != 0 && uint(side) > 32u - bit) low |= data[word + 1u] << (32u - bit);
+  if (side > 32) {
+    high = data[word + 1u] >> bit;
+    if (bit != 0 && uint(side) > 64u - bit) high |= data[word + 2u] << (32u - bit);
+  }
+  return uvec2(low, high);
+}
+float distanceAt(int x, float dy, float dz) {
+  precise float dx = center(0, x) - query.x;
+  precise float result = (dx * dx + dy) + dz;
+  return result;
+}
+
+void searchBlock(ivec3 block, float localX, inout float best) {
+  uint pattern = indices[uint(block.x) + uint(blocks.x) *
+      (uint(block.y) + uint(blocks.y) * uint(block.z))];
+  ivec3 low = unpackBox(data[13u + pattern * 2u]);
+  if (low.x == 64) return;
+  ivec3 base = block * side;
+  ivec3 high = min(unpackBox(data[14u + pattern * 2u]), cells - base - 1);
+  if (any(lessThan(high, low))) return;
+  vec3 lower = vec3(gap(0, base.x + low.x, base.x + high.x),
+                    gap(1, base.y + low.y, base.y + high.y),
+                    gap(2, base.z + low.z, base.z + high.z));
+  if ((lower.x + lower.y) + lower.z > best * slack) return;
+  uvec2 valid = lowBits64(high.x + 1);
+  int cut = int(clamp(floor(localX) - float(base.x) + 1, 0, float(high.x + 1)));
+  uvec2 left = lowBits64(cut);
+  for (int z = low.z; z <= high.z; ++z) {
+    float dz = square(center(2, base.z + z) - query.z);
+    if ((lower.x + lower.y) + dz > best * slack) continue;
+    for (int y = low.y; y <= high.y; ++y) {
+      float dy = square(center(1, base.y + y) - query.y);
+      if ((lower.x + dy) + dz > best * slack) continue;
+      uvec2 occupied = occupiedRow(pattern, y, z) & valid;
+      uvec2 leftBits = occupied & left;
+      uvec2 rightBits = occupied & ~left;
+      int l = leftBits.y != 0 ? 32 + findMSB(leftBits.y) : findMSB(leftBits.x);
+      if (l >= 0) best = min(best, distanceAt(base.x + l, dy, dz));
+      int r = rightBits.x != 0 ? findLSB(rightBits.x) :
+          rightBits.y != 0 ? 32 + findLSB(rightBits.y) : -1;
+      if (r >= 0) best = min(best, distanceAt(base.x + r, dy, dz));
+    }
+  }
+}
+
+void main() {
+  uint id = gl_GlobalInvocationID.x;
+  if (id >= parameters.count) return;
+  query = queries[id].xyz;
+  if (!(parameters.limit > 0) || any(isnan(query)) || any(isinf(query))) {
+    results[id] = infinity;
+    return;
+  }
+  origin = uintBitsToFloat(uvec3(data[0], data[1], data[2]));
+  voxel = uintBitsToFloat(data[3]);
+  cells = ivec3(data[4], data[5], data[6]);
+  side = int(data[7]);
+  blocks = ivec3(data[8], data[9], data[10]);
+  vec3 local = (query - origin) / voxel - 0.5;
+  ivec3 home = ivec3(clamp(floor(local / float(side)), vec3(0), vec3(blocks - 1)));
+  float best = parameters.limit;
+  ivec3 block;
+  float zBound, yzBound, xyzBound;
+  NearAxis zs = nearAxis(2, home.z);
+  while (nextBlock(zs, 2, 0, best, block.z, zBound)) {
+    NearAxis ys = nearAxis(1, home.y);
+    while (nextBlock(ys, 1, zBound, best, block.y, yzBound)) {
+      NearAxis xs = nearAxis(0, home.x);
+      while (nextBlock(xs, 0, yzBound, best, block.x, xyzBound))
+        searchBlock(block, local.x, best);
+    }
+  }
+  results[id] = best < parameters.limit ? best : infinity;
+}

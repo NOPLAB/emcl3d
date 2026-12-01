@@ -6,7 +6,7 @@
 
 ## Overview
 
-ROS 2 localization with six degrees of freedom against a static PCD point map.
+ROS 2 localization with six degrees of freedom against a static PCD or compressed VQ map.
 The filter estimates translation and rotation using SE(3) particles,
 nearest-map-point likelihoods, effective-sample-size resampling, and bounded
 expansion resetting.
@@ -27,12 +27,13 @@ CI covers these ROS 2 distributions on x86_64 and ARM64:
 
 Install ROS 2, `colcon`, and `rosdep`, and initialize rosdep before building.
 [package.xml](package.xml) declares the CPU dependencies, including Eigen, PCL,
-OpenMP, and the ROS interfaces.
+OpenMP, vq_map_server, and the ROS interfaces.
 
-Runtime inputs are a PCD map, external odometry TF, and already deskewed point
-clouds. The map must contain finite XYZ points in `map_frame`; map and cloud
-coordinates use metres. A missing, unreadable, or empty map fails startup.
-The map is voxelized once and remains static.
+Runtime inputs are a map, external odometry TF, and already deskewed point
+clouds. Specify exactly one of `map_path` (a PCD of finite XYZ points) and
+`vq_map_topic` (a VqMap3D snapshot in `map_frame`). Distances are measured in
+metres. A missing, unreadable, or empty map fails startup; the selected map
+remains static.
 
 ## Build
 
@@ -44,10 +45,12 @@ source /opt/ros/humble/setup.bash
 mkdir -p ~/ros2_ws/src
 cd ~/ros2_ws/src
 git clone https://github.com/NOPLAB/emcl3d.git
+git clone https://github.com/NOPLAB/vq_map_server.git
+git -C vq_map_server checkout 28cd7b4baa725ac03000b0922ddf032e87919d65
 cd ~/ros2_ws
 rosdep update --rosdistro "$ROS_DISTRO"
 rosdep install --from-paths src --ignore-src --rosdistro "$ROS_DISTRO" -y
-colcon build --packages-select emcl3d \
+colcon build --packages-up-to emcl3d \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON
 ```
 
@@ -59,7 +62,7 @@ development dependencies and rebuild:
 
 ```bash
 sudo apt-get install libvulkan-dev glslang-tools
-colcon build --packages-select emcl3d --cmake-args \
+colcon build --packages-up-to emcl3d --cmake-args \
   -DCMAKE_BUILD_TYPE=Release -DEMCL3D_ENABLE_VULKAN=ON
 ```
 
@@ -75,6 +78,12 @@ source install/setup.bash
 ros2 launch emcl3d emcl3d.launch.xml \
   map_path:=/absolute/path/map.pcd cloud_topic:=/deskewed_points
 ```
+
+For a compressed map, start `vq_map_server_3d` using the map in `map_frame`,
+then launch EMCL3D with `vq_map_topic:=/vq_map_server_3d/map` instead of
+`map_path`. It reads one reliable, transient-local snapshot at startup.
+CPU and Vulkan compute distances directly to occupied voxel centres without
+expanding the map to a point cloud. The PCD path uses voxel centroids instead.
 
 The XML launch file starts `emcl3d_node` and loads
 [config/emcl3d.yaml](config/emcl3d.yaml). Override it with
@@ -92,6 +101,7 @@ message, or enable [Global localization](#global-localization).
 | `cloud_topic` (default `/points`) | `sensor_msgs/msg/PointCloud2` | Already deskewed into the sensor frame at `header.stamp`; finite scalar FLOAT32/FLOAT64 XYZ fields. |
 | `initialpose` | `geometry_msgs/msg/PoseWithCovarianceStamped` | Full 6D pose and symmetric positive-semidefinite 6x6 covariance, including translation/rotation cross-correlation. |
 | `map` (when global localization requires free space) | `nav_msgs/msg/OccupancyGrid` | Separate free-space grid in `map_frame`; reliable, transient-local QoS. |
+| `vq_map_topic` (optional map source) | `vq_map_server/msg/VqMap3D` | Static version-1 binary occupancy in `map_frame`; reliable, transient-local QoS. |
 | TF | `odom_frame -> base_frame` | Available at each accepted cloud's exact stamp. |
 | TF | `base_frame -> cloud.header.frame_id` | Available at that same exact stamp; identity if the cloud is already in `base_frame`. |
 
@@ -112,7 +122,7 @@ and uses `emcl3d/action/GlobalLocalization`.
 ### Parameters
 
 [config/emcl3d.yaml](config/emcl3d.yaml) lists every application parameter with
-usable defaults except the required `map_path`. Lengths are metres, angles are
+usable defaults except the required map source. Lengths are metres, angles are
 radians, noise vectors are standard deviations, and covariance values are
 squared units.
 

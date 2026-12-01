@@ -4,6 +4,7 @@
 #include <emcl3d/global_localizer.hpp>
 #include <emcl3d/action/global_localization.hpp>
 #include "timing.hpp"
+#include "vq_input.hpp"
 
 #include <diagnostic_msgs/msg/diagnostic_array.hpp>
 #include <geometry_msgs/msg/pose_array.hpp>
@@ -174,9 +175,16 @@ public:
       Eigen::AngleAxisd(initial_pose[3], Eigen::Vector3d::UnitX())).toRotationMatrix();
 
     const auto map_path = declare_parameter<std::string>("map_path", "");
-    require(!map_path.empty(), "map_path must name a PCD map in map_frame");
+    const auto map_topic = declare_parameter<std::string>("vq_map_topic", "");
+    require(map_path.empty() != map_topic.empty(),
+      "Specify exactly one of map_path (PCD) or vq_map_topic (VqMap3D)");
     auto map = std::make_shared<Map>(declare_parameter<std::string>("compute_backend", "cpu"));
-    map->load(map_path, number("map_voxel_size", 0.2, 0.0));
+    const auto map_voxel_size = number("map_voxel_size", 0.2, 0.0);
+    if (map_topic.empty()) {
+      map->load(map_path, map_voxel_size);
+    } else {
+      load_vq_input(*this, map_topic, map_frame_, *map);
+    }
     map_ = map;
     filter_ = std::make_unique<ParticleFilter>(config_, map_);
     filter_->initialize(estimate_pose_, estimate_covariance_);

@@ -10,9 +10,11 @@ struct VulkanTimings;
 }
 namespace emcl3d::detail {
 class MapIndex;
+class VqDistance;
 class VulkanDistance {
 public:
   explicit VulkanDistance(const MapIndex &index);
+  explicit VulkanDistance(const VqDistance &map);
   ~VulkanDistance();
   void squaredDistances(const std::vector<Eigen::Vector4f> &queries, float limit,
                         std::vector<float> &output, VulkanTimings *timings);

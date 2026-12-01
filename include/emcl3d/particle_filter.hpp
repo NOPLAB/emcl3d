@@ -11,6 +11,8 @@
 #include <vector>
 #include <utility>
 
+namespace vq_map_server::map3d { class VqMap; }
+
 namespace emcl3d {
 using Pose = Eigen::Isometry3d;
 using Matrix6 = Eigen::Matrix<double, 6, 6>;
@@ -48,6 +50,7 @@ public:
   // Load before sharing; concurrent distance/contains queries are read-only.
   // Do not call load concurrently with queries.
   void load(const std::string &path, double voxel_size);
+  void loadVq(vq_map_server::map3d::VqMap map);
   // Search below the squared limit; omitted points return infinity.
   double distance(const Eigen::Vector3d &point,
       float squared_limit = std::numeric_limits<float>::max()) const;

@@ -3,6 +3,8 @@
 #include "vulkan_context.hpp"
 #include "map_index.hpp"
 #include "map_distance_spirv.hpp"
+#include "vq_distance.hpp"
+#include "vq_distance_spirv.hpp"
 #include "emcl3d/particle_filter.hpp"
 #include "timing.hpp"
 #include <array>
@@ -72,6 +74,22 @@ struct VulkanDistance::Impl {
     blocks = context.buffer(index.blocks.size() * sizeof(MapIndex::Block), BufferLocation::Device);
     context.write(*nodes, converted.data(), converted.size() * sizeof(DeviceNode));
     context.write(*blocks, index.blocks.data(), index.blocks.size() * sizeof(MapIndex::Block));
+    initialize(map_distance_spirv, sizeof(map_distance_spirv));
+  }
+
+  explicit Impl(const VqDistance &map) {
+    const auto words = map.deviceGeometry();
+    const auto &indices = map.blockIndices();
+    const size_t geometry_bytes = words.size() * sizeof(uint32_t);
+    const size_t index_bytes = indices.size() * sizeof(uint32_t);
+    nodes = context.buffer(index_bytes, BufferLocation::Device);
+    blocks = context.buffer(geometry_bytes, BufferLocation::Device);
+    context.write(*nodes, indices.data(), index_bytes);
+    context.write(*blocks, words.data(), geometry_bytes);
+    initialize(vq_distance_spirv, sizeof(vq_distance_spirv));
+  }
+
+  void initialize(const uint32_t *spirv, size_t bytes) {
     std::array<vk::DescriptorSetLayoutBinding, 4> bindings;
     for (uint32_t i = 0; i < bindings.size(); ++i)
       bindings[i] = vk::DescriptorSetLayoutBinding(
@@ -82,7 +100,7 @@ struct VulkanDistance::Impl {
     pipeline_layout = context.device->createPipelineLayoutUnique(
         vk::PipelineLayoutCreateInfo({}, 1, &*descriptor_layout, 1, &push));
     auto shader = context.device->createShaderModuleUnique(
-        vk::ShaderModuleCreateInfo({}, sizeof(map_distance_spirv), map_distance_spirv));
+        vk::ShaderModuleCreateInfo({}, bytes, spirv));
     pipeline = context.device->createComputePipelineUnique({}, vk::ComputePipelineCreateInfo(
         {}, vk::PipelineShaderStageCreateInfo({}, vk::ShaderStageFlagBits::eCompute,
                                              *shader, "main"), *pipeline_layout)).value;
@@ -159,6 +177,7 @@ struct VulkanDistance::Impl {
 };
 
 VulkanDistance::VulkanDistance(const MapIndex &index) : impl_(std::make_unique<Impl>(index)) {}
+VulkanDistance::VulkanDistance(const VqDistance &map) : impl_(std::make_unique<Impl>(map)) {}
 VulkanDistance::~VulkanDistance() = default;
 void VulkanDistance::squaredDistances(const std::vector<Eigen::Vector4f> &queries, float limit,
                                      std::vector<float> &output, VulkanTimings *timings) {

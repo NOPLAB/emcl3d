@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #include "emcl3d/particle_filter.hpp"
 #include "map_index.hpp"
+#include "vq_distance.hpp"
 #ifdef EMCL3D_ENABLE_VULKAN
 #include "vulkan_distance.hpp"
 #endif
@@ -16,12 +17,28 @@
 namespace emcl3d {
 struct Map::Impl {
   detail::MapIndex index;
+  std::unique_ptr<detail::VqDistance> vq;
   Eigen::Vector3d minimum, maximum;
   bool loaded = false;
   bool use_gpu = false;
 #ifdef EMCL3D_ENABLE_VULKAN
   std::unique_ptr<detail::VulkanDistance> gpu;
 #endif
+  float squaredDistance(const Eigen::Array4f &query, float limit) const {
+    return vq ? vq->squaredDistance(query, limit) : index.squaredDistance(query, limit);
+  }
+  void build(pcl::PointCloud<pcl::PointXYZ> &cloud) {
+    if (cloud.empty()) throw std::runtime_error("Voxelized map contains no points");
+    pcl::PointXYZ low, high;
+    pcl::getMinMax3D(cloud, low, high);
+    minimum = low.getVector3fMap().cast<double>();
+    maximum = high.getVector3fMap().cast<double>();
+    index.build(cloud);
+#ifdef EMCL3D_ENABLE_VULKAN
+    if (use_gpu) gpu = std::make_unique<detail::VulkanDistance>(index);
+#endif
+    loaded = true;
+  }
 };
 Map::Map(const std::string &compute_backend) : impl_(std::make_unique<Impl>()) {
   if (compute_backend != "cpu" && compute_backend != "vulkan")
@@ -36,8 +53,6 @@ Map::~Map() = default;
 void Map::load(const std::string &path, double voxel_size) {
   if (!std::isfinite(voxel_size) || voxel_size <= 0)
     throw std::invalid_argument("map_voxel_size must be positive");
-  auto next = std::make_unique<Impl>();
-  next->use_gpu = impl_->use_gpu;
   pcl::PointCloud<pcl::PointXYZ>::Ptr input(new pcl::PointCloud<pcl::PointXYZ>);
   if (pcl::io::loadPCDFile(path, *input) < 0)
     throw std::runtime_error("Cannot load PCD map: " + path);
@@ -51,14 +66,19 @@ void Map::load(const std::string &path, double voxel_size) {
   filter.setLeafSize(voxel_size, voxel_size, voxel_size);
   pcl::PointCloud<pcl::PointXYZ> cloud;
   filter.filter(cloud);
-  if (cloud.empty()) throw std::runtime_error("Voxelized map contains no points");
-  pcl::PointXYZ low, high;
-  pcl::getMinMax3D(cloud, low, high);
-  next->minimum = low.getVector3fMap().cast<double>();
-  next->maximum = high.getVector3fMap().cast<double>();
-  next->index.build(cloud);
+  auto next = std::make_unique<Impl>();
+  next->use_gpu = impl_->use_gpu;
+  next->build(cloud);
+  impl_ = std::move(next);
+}
+void Map::loadVq(vq_map_server::map3d::VqMap map) {
+  auto next = std::make_unique<Impl>();
+  next->use_gpu = impl_->use_gpu;
+  next->vq = std::make_unique<detail::VqDistance>(std::move(map));
+  next->minimum = next->vq->minimum;
+  next->maximum = next->vq->maximum;
 #ifdef EMCL3D_ENABLE_VULKAN
-  if (next->use_gpu) next->gpu = std::make_unique<detail::VulkanDistance>(next->index);
+  if (next->use_gpu) next->gpu = std::make_unique<detail::VulkanDistance>(*next->vq);
 #endif
   next->loaded = true;
   impl_ = std::move(next);
@@ -66,7 +86,7 @@ void Map::load(const std::string &path, double voxel_size) {
 double Map::distance(const Eigen::Vector3d &p, float squared_limit) const {
   if (!impl_->loaded) throw std::logic_error("Map is not loaded");
   const Eigen::Array4f query(float(p.x()), float(p.y()), float(p.z()), 0);
-  return std::sqrt(impl_->index.squaredDistance(query, squared_limit));
+  return std::sqrt(impl_->squaredDistance(query, squared_limit));
 }
 void Map::squaredDistances(const std::vector<Eigen::Vector4f> &queries, float squared_limit,
     std::vector<float> &output, int num_threads) const {
@@ -86,7 +106,7 @@ void Map::squaredDistances(const std::vector<Eigen::Vector4f> &queries, float sq
 #pragma omp parallel for num_threads(num_threads > 0 ? num_threads : omp_get_max_threads())
   for (size_t i = 0; i < queries.size(); ++i) {
     const Eigen::Array4f query(queries[i].x(), queries[i].y(), queries[i].z(), 0);
-    output[i] = impl_->index.squaredDistance(query, squared_limit);
+    output[i] = impl_->squaredDistance(query, squared_limit);
   }
 }
 bool Map::usesGpu() const { return impl_->use_gpu; }
