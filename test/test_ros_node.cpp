@@ -397,6 +397,44 @@ TEST_F(ManualInitialPoseTest, DoesNotApplyExpiredRequestWhenOdometryEventuallyAr
   EXPECT_FALSE(seed_applied);
 }
 
+TEST_F(ManualInitialPoseTest, TracksNewerCloudQueuedWhileInitialPoseWaitsForTf) {
+  auto observation = cloud();
+  observation.header.frame_id = "moving_base";
+  observation.header.stamp = rclcpp::Time(initial.header.stamp) +
+    rclcpp::Duration::from_seconds(0.005);
+  std::promise<void> seeded, tracked;
+  auto seed = seeded.get_future();
+  auto tracking = tracked.get_future();
+  auto tf_sub = driver->create_subscription<tf2_msgs::msg::TFMessage>(
+    "/tf", 10, [&](const tf2_msgs::msg::TFMessage & message) {
+      for (const auto & transform : message.transforms) {
+        if (transform.header.frame_id != "map" || transform.child_frame_id != "moving_odom") {
+          continue;
+        }
+        if (transform.header.stamp == initial.header.stamp) {
+          seeded.set_value();
+        } else if (transform.header.stamp == observation.header.stamp) {
+          tracked.set_value();
+        }
+      }
+    });
+  discover(tf_sub);
+
+  initial_pub->publish(initial);
+  rclcpp::TimerBase::SharedPtr deliver_tf, deliver_cloud;
+  deliver_cloud = driver->create_wall_timer(std::chrono::milliseconds(20), [&]() {
+    deliver_cloud->cancel();
+    cloud_pub->publish(observation);
+    deliver_tf = driver->create_wall_timer(std::chrono::milliseconds(40), [&]() {
+      deliver_tf->cancel();
+      send_odom(next_stamp, 2);
+    });
+  });
+
+  await(seed);
+  await(tracking);
+}
+
 TEST_F(RosNodeTest, RejectsMalformedStorageWithoutPublishingPose) {
   std::promise<void> promise;
   auto future = promise.get_future();

@@ -729,7 +729,9 @@ private:
       filter_usable_ = true;
       initial_stamp_ = stamp;
       last_stamp_ = rclcpp::Time(0, 0, get_clock()->get_clock_type());
-      pending_.reset();
+      if (pending_ && rclcpp::Time(pending_->header.stamp, get_clock()->get_clock_type()) < stamp) {
+        pending_.reset();
+      }
       alpha_ = 0.0;
       support_ratio_ = 0.0;
       status(diagnostic_msgs::msg::DiagnosticStatus::WARN,
