@@ -36,9 +36,17 @@ jobs:
       EMCL3D_DISABLE_VULKAN_DISCOVERY: ${{ matrix.vulkan == 'OFF' && 'ON' || 'OFF' }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: src/emcl3d
+          persist-credentials: false
+
+      - name: Check out the VQ map dependency
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NOPLAB/vq_map_server
+          ref: 28cd7b4baa725ac03000b0922ddf032e87919d65
+          path: src/vq_map_server
           persist-credentials: false
 
       - name: Install dependencies
@@ -57,9 +65,10 @@ jobs:
           fi
 
       - name: Build
+        env:
+          BASH_ENV: /opt/ros/${{ matrix.ros_distro }}/setup.bash
         run: |
-          source /opt/ros/"$ROS_DISTRO"/setup.bash
-          colcon build --packages-select emcl3d --executor sequential \
+          colcon build --packages-up-to emcl3d --executor sequential \
             --event-handlers console_direct+ \
             --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON -DBUILD_BENCHMARKS=ON \
             -DEMCL3D_ENABLE_VULKAN="$EMCL3D_VULKAN" \
@@ -67,7 +76,10 @@ jobs:
 
       - name: Validate portable compute shader
         if: ${{ matrix.vulkan == 'ON' }}
-        run: spirv-val --target-env vulkan1.1 build/emcl3d/generated/map_distance.spv
+        run: |
+          for shader in map_distance vq_distance; do
+            spirv-val --target-env vulkan1.1 "build/emcl3d/generated/$shader.spv"
+          done
 
       - name: Test
         if: ${{ matrix.vulkan == 'OFF' }}
@@ -83,7 +95,7 @@ jobs:
 
       - name: Upload test results
         if: ${{ always() && matrix.vulkan == 'OFF' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.ros_distro }}-${{ matrix.runner }}-test-results
           path: build/emcl3d/test_results
