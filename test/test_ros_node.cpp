@@ -276,6 +276,165 @@ TEST_F(RosNodeTest, PublishesOutOfMapInitialPoseWithoutAnotherCloud) {
   EXPECT_DOUBLE_EQ(transform.transform.translation.y, -1000.0);
   EXPECT_NEAR(transform.transform.translation.z, -0.7, 1e-10);
 }
+
+class ManualInitialPoseTest : public RosNodeTest {
+protected:
+  using InitialPose = geometry_msgs::msg::PoseWithCovarianceStamped;
+
+  void SetUp() override {
+    RosNodeTest::SetUp();
+    ASSERT_FALSE(HasFatalFailure());
+    configure_global({{"odom_frame", "moving_odom"}, {"base_frame", "moving_base"},
+      {"tf_wait_timeout", 0.3}});
+    motion = driver->create_publisher<tf2_msgs::msg::TFMessage>("/tf", 10);
+    initial_pub = driver->create_publisher<InitialPose>("initialpose", 1);
+    discover_publisher(motion);
+    discover_publisher(initial_pub);
+
+    std::promise<void> ready;
+    auto ready_future = ready.get_future();
+    auto observation = cloud();
+    observation.header.frame_id = "moving_base";
+    auto pose_sub = driver->create_subscription<InitialPose>(
+      "mcl_pose", 10, [&](const InitialPose & pose) {
+        if (pose.header.stamp == observation.header.stamp) {
+          ready.set_value();
+        }
+      });
+    discover(pose_sub);
+    const rclcpp::Time start(observation.header.stamp);
+    send_odom(start, 0);
+    cloud_pub->publish(observation);
+    await(ready_future);
+    initial.header.frame_id = "map";
+    initial.header.stamp = start + rclcpp::Duration::from_seconds(0.025);
+    initial.pose.pose.position.x = 10;
+    initial.pose.pose.orientation.w = 1;
+    next_stamp = start + rclcpp::Duration::from_seconds(0.050);
+  }
+
+  void send_odom(const rclcpp::Time & stamp, double x) {
+    tf2_msgs::msg::TFMessage message;
+    auto & odom = message.transforms.emplace_back();
+    odom.header.frame_id = "moving_odom";
+    odom.child_frame_id = "moving_base";
+    odom.header.stamp = stamp;
+    odom.transform.translation.x = x;
+    odom.transform.rotation.w = 1;
+    motion->publish(message);
+  }
+
+  rclcpp::Publisher<tf2_msgs::msg::TFMessage>::SharedPtr motion;
+  rclcpp::Publisher<InitialPose>::SharedPtr initial_pub;
+  InitialPose initial;
+  rclcpp::Time next_stamp;
+};
+
+TEST_F(ManualInitialPoseTest, AppliesSingleRequestAtOriginalStampWhenOdometryArrivesLate) {
+  std::promise<geometry_msgs::msg::TransformStamped> corrected;
+  auto correction = corrected.get_future();
+  auto tf_sub = driver->create_subscription<tf2_msgs::msg::TFMessage>(
+    "/tf", 10, [&](const tf2_msgs::msg::TFMessage & message) {
+      for (const auto & transform : message.transforms) {
+        if (transform.header.frame_id == "map" && transform.child_frame_id == "moving_odom") {
+          corrected.set_value(transform);
+        }
+      }
+    });
+  discover(tf_sub);
+
+  rclcpp::TimerBase::SharedPtr deliver_tf;
+  deliver_tf = driver->create_wall_timer(std::chrono::milliseconds(60), [&]() {
+    deliver_tf->cancel();
+    send_odom(next_stamp, 2);
+  });
+  initial_pub->publish(initial);
+
+  await(correction);
+  const auto result = correction.get();
+  EXPECT_EQ(result.header.stamp, initial.header.stamp);
+  EXPECT_NEAR(result.transform.translation.x, 9, 1e-9);
+}
+
+TEST_F(ManualInitialPoseTest, DoesNotApplyExpiredRequestWhenOdometryEventuallyArrives) {
+  using diagnostic_msgs::msg::DiagnosticStatus;
+  std::promise<void> rejected, tracked;
+  auto rejection = rejected.get_future();
+  auto tracking = tracked.get_future();
+  bool request_rejected = false;
+  auto diagnostics = driver->create_subscription<diagnostic_msgs::msg::DiagnosticArray>(
+    "diagnostics", 10, [&](const diagnostic_msgs::msg::DiagnosticArray & message) {
+      for (const auto & status : message.status) {
+        if (!request_rejected && status.level == DiagnosticStatus::WARN &&
+            status.message.find("Rejected initialpose:") == 0) {
+          request_rejected = true;
+          rejected.set_value();
+        }
+      }
+    });
+  bool seed_applied = false;
+  auto pose_sub = driver->create_subscription<InitialPose>(
+    "mcl_pose", 10, [&](const InitialPose & pose) {
+      if (pose.header.stamp == initial.header.stamp) {
+        seed_applied = true;
+      }
+      if (rclcpp::Time(pose.header.stamp) == next_stamp) {
+        tracked.set_value();
+      }
+    });
+  discover(diagnostics);
+  discover(pose_sub);
+
+  initial_pub->publish(initial);
+  await(rejection);
+  send_odom(next_stamp, 2);
+  auto observation = cloud();
+  observation.header.frame_id = "moving_base";
+  observation.header.stamp = next_stamp;
+  cloud_pub->publish(observation);
+
+  await(tracking);
+  EXPECT_FALSE(seed_applied);
+}
+
+TEST_F(ManualInitialPoseTest, TracksNewerCloudQueuedWhileInitialPoseWaitsForTf) {
+  auto observation = cloud();
+  observation.header.frame_id = "moving_base";
+  observation.header.stamp = rclcpp::Time(initial.header.stamp) +
+    rclcpp::Duration::from_seconds(0.005);
+  std::promise<void> seeded, tracked;
+  auto seed = seeded.get_future();
+  auto tracking = tracked.get_future();
+  auto tf_sub = driver->create_subscription<tf2_msgs::msg::TFMessage>(
+    "/tf", 10, [&](const tf2_msgs::msg::TFMessage & message) {
+      for (const auto & transform : message.transforms) {
+        if (transform.header.frame_id != "map" || transform.child_frame_id != "moving_odom") {
+          continue;
+        }
+        if (transform.header.stamp == initial.header.stamp) {
+          seeded.set_value();
+        } else if (transform.header.stamp == observation.header.stamp) {
+          tracked.set_value();
+        }
+      }
+    });
+  discover(tf_sub);
+
+  initial_pub->publish(initial);
+  rclcpp::TimerBase::SharedPtr deliver_tf, deliver_cloud;
+  deliver_cloud = driver->create_wall_timer(std::chrono::milliseconds(20), [&]() {
+    deliver_cloud->cancel();
+    cloud_pub->publish(observation);
+    deliver_tf = driver->create_wall_timer(std::chrono::milliseconds(40), [&]() {
+      deliver_tf->cancel();
+      send_odom(next_stamp, 2);
+    });
+  });
+
+  await(seed);
+  await(tracking);
+}
+
 TEST_F(RosNodeTest, RejectsMalformedStorageWithoutPublishingPose) {
   std::promise<void> promise;
   auto future = promise.get_future();

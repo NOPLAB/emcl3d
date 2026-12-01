@@ -257,9 +257,11 @@ means current ROS time, not latest TF. The message frame is transformed to
 `map_frame` at that instant, and the complete covariance is rotated by
 `diag(R, R)`, preserving its cross terms. Translation and rotation covariance
 components use fixed reference-frame axes, consistent with ROS pose covariance.
-The node requires stamped odometry at initialization, rejects clouds preceding
-that stamp, and integrates motion from the initial pose's instant to the next
-cloud. Missing TF or invalid pose/covariance rejects the entire initialization.
+The node keeps the latest manual request and waits up to `tf_wait_timeout` for
+TF at the original stamp, without blocking cloud processing. Invalid
+pose/covariance or missing TF at the deadline rejects the request. Once applied,
+the node rejects clouds preceding that stamp and integrates motion from the
+initial pose's instant to the next cloud.
 An accepted manual pose is published immediately, including `map -> odom`,
 without requiring a cloud or map support. This also applies outside map bounds;
 the diagnostic remains a warning until an observation confirms support.
