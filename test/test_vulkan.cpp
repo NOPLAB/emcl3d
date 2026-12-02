@@ -5,7 +5,10 @@
 #include "map_fixture.hpp"
 #include <gtest/gtest.h>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <memory>
+#include <string>
 
 namespace {
 TEST(Vulkan, BatchDistancesMatchScalarAcrossBoundsAndBufferReuse) {
@@ -29,6 +32,31 @@ TEST(Vulkan, BatchDistancesMatchScalarAcrossBoundsAndBufferReuse) {
         ASSERT_FLOAT_EQ(std::sqrt(result[i]),
             map.distance(queries[i].head<3>().cast<double>(), limit));
       }
+    }
+  }
+}
+TEST(Vulkan, SingleLeafMapMatchesScalar) {
+  // Five points make the whole tree one leaf, so the root itself is a leaf reference.
+  std::unique_ptr<FILE, decltype(&std::fclose)> file(std::tmpfile(), &std::fclose);
+  ASSERT_TRUE(file);
+  std::fputs("VERSION .7\nFIELDS x y z\nSIZE 4 4 4\nTYPE F F F\nCOUNT 1 1 1\n"
+      "WIDTH 5\nHEIGHT 1\nVIEWPOINT 0 0 0 1 0 0 0\nPOINTS 5\nDATA ascii\n"
+      "0 0 0\n1 0 0\n0 2 0\n0 0 3\n1.5 1.5 1.5\n", file.get());
+  ASSERT_EQ(std::fflush(file.get()), 0);
+  emcl3d::Map map("vulkan");
+  map.load("/proc/self/fd/" + std::to_string(::fileno(file.get())), 0.01);
+  std::vector<Eigen::Vector4f> queries;
+  for (int i = 0; i < 70; ++i)
+    queries.emplace_back(0.11f * i - 3, 0.07f * (i % 13) - 0.5f, 0.05f * (i % 17), 0);
+  std::vector<float> result;
+  for (float limit : {std::numeric_limits<float>::max(), 1.0f, 0.0f}) {
+    SCOPED_TRACE(limit);
+    map.squaredDistances(queries, limit, result);
+    ASSERT_EQ(result.size(), queries.size());
+    for (size_t i = 0; i < queries.size(); ++i) {
+      SCOPED_TRACE(i);
+      ASSERT_FLOAT_EQ(std::sqrt(result[i]),
+          map.distance(queries[i].head<3>().cast<double>(), limit));
     }
   }
 }

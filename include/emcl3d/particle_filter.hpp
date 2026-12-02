@@ -91,6 +91,7 @@ private:
   std::vector<Particle> particles_;
   std::vector<Eigen::Vector4f> queries_;
   std::vector<float> squared_distances_;
+  std::vector<size_t> slots_;  // Query block of each scan point in the GPU batch.
   std::mt19937 random_;
   int bad_updates_ = 0;
 };

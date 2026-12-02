@@ -15,43 +15,61 @@
 
 namespace emcl3d::detail {
 namespace {
+// Layout of shaders/map_distance.comp: an internal node carries both child
+// boxes, so a traversal step is one fetch. Entry 0 holds only the root reference.
 struct alignas(16) DeviceNode {
-  float low[4], high[4];
-  uint32_t meta[4];
+  float low_a[4], high_a[4], low_b[4], high_b[4];
+  uint32_t refs[4];
 };
-static_assert(sizeof(DeviceNode) == 48);
+static_assert(sizeof(DeviceNode) == 80);
 static_assert(sizeof(MapIndex::Block) == 48);
 static_assert(sizeof(Eigen::Vector4f) == 16);
+constexpr uint32_t leaf_bit = 0x80000000u;
+// A leaf reference packs first << 3 | (count - 1) below the leaf bit.
+constexpr size_t max_leaf_blocks = 8;
+static_assert(MapIndex::gpu_leaf_size <= 4 * max_leaf_blocks);
 
 std::vector<DeviceNode> convert(const MapIndex &index) {
   if (index.nodes.empty() || index.blocks.empty() ||
-      index.nodes.size() > UINT32_MAX || index.blocks.size() > UINT32_MAX / 3)
+      index.nodes.size() >= leaf_bit || index.blocks.size() > (leaf_bit >> 3))
     throw std::length_error("Vulkan: empty or oversized map index");
   // Preorder children must follow their parent. This also rules out cycles.
   std::vector<uint32_t> depths(index.nodes.size(), 0);
   depths[0] = 1;
-  std::vector<DeviceNode> result(index.nodes.size());
+  std::vector<uint32_t> refs(index.nodes.size());
+  uint32_t internal = 1;
   for (size_t i = 0; i < index.nodes.size(); ++i) {
     const auto &node = index.nodes[i];
     if (!depths[i] || depths[i] > 32)
       throw std::length_error("Vulkan: map tree exceeds 32-entry traversal stack");
     if (node.count) {
-      if (node.first > index.blocks.size() || node.count > index.blocks.size() - node.first)
+      if (node.count > max_leaf_blocks || node.first > index.blocks.size() ||
+          node.count > index.blocks.size() - node.first)
         throw std::invalid_argument("Vulkan: invalid map leaf range");
+      refs[i] = leaf_bit | static_cast<uint32_t>(node.first) << 3 |
+                static_cast<uint32_t>(node.count - 1);
     } else {
       for (auto child : {node.left, node.right}) {
         if (child <= i || child >= index.nodes.size() || depths[child])
           throw std::invalid_argument("Vulkan: invalid preorder map tree");
         depths[child] = depths[i] + 1;
       }
+      refs[i] = internal++;
     }
-    auto &dest = result[i];
-    std::memcpy(dest.low, node.low.data(), sizeof(dest.low));
-    std::memcpy(dest.high, node.high.data(), sizeof(dest.high));
-    dest.meta[0] = static_cast<uint32_t>(node.first);
-    dest.meta[1] = static_cast<uint32_t>(node.count);
-    dest.meta[2] = static_cast<uint32_t>(node.left);
-    dest.meta[3] = static_cast<uint32_t>(node.right);
+  }
+  std::vector<DeviceNode> result(internal, DeviceNode{});
+  result[0].refs[0] = refs[0];
+  for (size_t i = 0; i < index.nodes.size(); ++i) {
+    const auto &node = index.nodes[i];
+    if (node.count) continue;
+    auto &dest = result[refs[i]];
+    const auto &a = index.nodes[node.left], &b = index.nodes[node.right];
+    std::memcpy(dest.low_a, a.low.data(), sizeof(dest.low_a));
+    std::memcpy(dest.high_a, a.high.data(), sizeof(dest.high_a));
+    std::memcpy(dest.low_b, b.low.data(), sizeof(dest.low_b));
+    std::memcpy(dest.high_b, b.high.data(), sizeof(dest.high_b));
+    dest.refs[0] = refs[node.left];
+    dest.refs[1] = refs[node.right];
   }
   return result;
 }

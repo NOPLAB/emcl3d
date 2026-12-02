@@ -8,9 +8,10 @@
 #include <limits>
 
 namespace emcl3d::detail {
-void MapIndex::build(pcl::PointCloud<pcl::PointXYZ> &cloud) {
-  nodes.reserve(4 * cloud.size() / leaf_size + 1);
-  blocks.reserve((cloud.size() + 3) / 4 + 2 * cloud.size() / leaf_size + 1);
+void MapIndex::build(pcl::PointCloud<pcl::PointXYZ> &cloud, size_t leaf) {
+  leaf_size_ = leaf;
+  nodes.reserve(4 * cloud.size() / leaf_size_ + 1);
+  blocks.reserve((cloud.size() + 3) / 4 + 2 * cloud.size() / leaf_size_ + 1);
   buildRange(cloud, 0, cloud.size());
 }
 size_t MapIndex::buildRange(pcl::PointCloud<pcl::PointXYZ> &cloud, size_t first, size_t last) {
@@ -26,7 +27,7 @@ size_t MapIndex::buildRange(pcl::PointCloud<pcl::PointXYZ> &cloud, size_t first,
   }
   nodes[id].low = low;
   nodes[id].high = high;
-  if (last - first <= leaf_size) {
+  if (last - first <= leaf_size_) {
     nodes[id].first = blocks.size();
     nodes[id].count = (last - first + 3) / 4;
     for (size_t i = first; i < last; i += 4) {
