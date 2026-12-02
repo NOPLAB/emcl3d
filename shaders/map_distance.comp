@@ -1,16 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #version 450
 layout(local_size_x = 64) in;
-struct Node { vec4 low; vec4 high; uvec4 meta; };
+// An internal node carries both child boxes, so one fetch decides the order
+// and a popped entry needs no refetch. A child reference with the top bit set
+// is a leaf: block range first << 3 | count - 1. nodes[0].refs.x is the root.
+struct Node { vec4 lowA; vec4 highA; vec4 lowB; vec4 highB; uvec4 refs; };
 layout(std430, binding = 0) readonly buffer Nodes { Node nodes[]; };
 layout(std430, binding = 1) readonly buffer Blocks { vec4 rows[]; };
 layout(std430, binding = 2) readonly buffer Queries { vec4 queries[]; };
 layout(std430, binding = 3) writeonly buffer Results { float results[]; };
 layout(push_constant) uniform Parameters { uint count; float limit; } parameters;
 
-float bound(uint id, vec3 query) {
-  precise vec3 gap = max(nodes[id].low.xyz - query, vec3(0)) +
-                    max(query - nodes[id].high.xyz, vec3(0));
+const uint leafBit = 0x80000000u;
+
+float bound(vec3 low, vec3 high, vec3 query) {
+  precise vec3 gap = max(low - query, vec3(0)) + max(query - high, vec3(0));
   precise vec3 square = gap * gap;
   precise float distance = (square.x + square.y) + square.z;
   return distance;
@@ -23,15 +27,17 @@ void main() {
   if (queryId >= parameters.count) return;
   vec3 query = queries[queryId].xyz;
   float best = parameters.limit;
-  uint stack[32];
+  uint stackRef[32];
+  float stackBound[32];
   uint size = 0;
-  uint id = 0;
-  float lower = bound(id, query);
+  uint ref = nodes[0].refs.x;
+  // The root box only prunes queries outside the whole map; visiting it is exact.
+  float lower = 0;
   for (;;) {
     if (visit(lower, best)) {
-      uvec4 meta = nodes[id].meta;
-      if (meta.y != 0) {
-        for (uint block = meta.x; block < meta.x + meta.y; ++block) {
+      if ((ref & leafBit) != 0) {
+        uint first = (ref & ~leafBit) >> 3;
+        for (uint block = first; block <= first + (ref & 7u); ++block) {
           precise vec4 dx = rows[3 * block] - query.x;
           precise vec4 dy = rows[3 * block + 1] - query.y;
           precise vec4 dz = rows[3 * block + 2] - query.z;
@@ -42,21 +48,28 @@ void main() {
           best = min(best, min(min(distance.x, distance.y), min(distance.z, distance.w)));
         }
       } else {
-        uint nearId = meta.z, farId = meta.w;
-        float a = bound(nearId, query), b = bound(farId, query);
+        Node node = nodes[ref];
+        uint nearRef = node.refs.x, farRef = node.refs.y;
+        float a = bound(node.lowA.xyz, node.highA.xyz, query);
+        float b = bound(node.lowB.xyz, node.highB.xyz, query);
         if (b < a) {
-          uint swapId = nearId; nearId = farId; farId = swapId;
+          uint swapRef = nearRef; nearRef = farRef; farRef = swapRef;
           float swapBound = a; a = b; b = swapBound;
         }
-        if (visit(b, best)) stack[size++] = farId;
-        id = nearId;
+        if (visit(b, best)) {
+          stackRef[size] = farRef;
+          stackBound[size] = b;
+          ++size;
+        }
+        ref = nearRef;
         lower = a;
         continue;
       }
     }
     if (size == 0) break;
-    id = stack[--size];
-    lower = bound(id, query);
+    --size;
+    ref = stackRef[size];
+    lower = stackBound[size];
   }
   results[queryId] = best < parameters.limit ? best : uintBitsToFloat(0x7f800000u);
 }

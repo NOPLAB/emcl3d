@@ -18,7 +18,9 @@ namespace emcl3d::detail {
 // Shared geometry; GPU upload converts node metadata, not point coordinates.
 class MapIndex {
 public:
-  static constexpr size_t leaf_size = 32;
+  // CPU search favours wide leaves; the Vulkan traversal is memory bound and
+  // reads fewer points per query with narrow ones (Map picks per backend).
+  static constexpr size_t cpu_leaf_size = 32, gpu_leaf_size = 8;
   using Block = Eigen::Array<float, 3, 4, Eigen::RowMajor>;
   struct alignas(64) Node {
     Eigen::Array4f low, high;
@@ -27,10 +29,11 @@ public:
   std::vector<Node> nodes;
   std::vector<Block> blocks;
 
-  void build(pcl::PointCloud<pcl::PointXYZ> &cloud);
+  void build(pcl::PointCloud<pcl::PointXYZ> &cloud, size_t leaf = cpu_leaf_size);
   float squaredDistance(const Eigen::Array4f &query, float limit) const;
 
 private:
+  size_t leaf_size_ = cpu_leaf_size;
   size_t buildRange(pcl::PointCloud<pcl::PointXYZ> &cloud, size_t first, size_t last);
   static float lowerBound(const Node &node, const Eigen::Array4f &query);
   void nearest(size_t id, const Eigen::Array4f &query, float &best) const;

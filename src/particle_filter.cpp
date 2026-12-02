@@ -5,8 +5,10 @@
 #include <Eigen/Eigenvalues>
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 #include <omp.h>
 
 namespace emcl3d {
@@ -15,6 +17,22 @@ Eigen::Matrix3d rotation(const Eigen::Vector3d &v) {
   const double angle = v.norm();
   return angle < 1e-12 ? Eigen::Matrix3d::Identity()
                       : Eigen::AngleAxisd(angle, v / angle).toRotationMatrix();
+}
+// Interleaves 21 bits of each 0.2 m cell index into a Morton key. Only the
+// query order depends on it, so wrapped indices cost speed, never results.
+uint64_t morton(const Eigen::Vector3d &point) {
+  uint64_t key = 0;
+  for (int axis = 0; axis < 3; ++axis) {
+    const double cell = std::clamp(std::floor(point[axis] / 0.2), -1e15, 1e15);
+    uint64_t x = static_cast<uint64_t>(static_cast<int64_t>(cell)) & 0x1fffff;
+    x = (x | x << 32) & 0x1f00000000ffffull;
+    x = (x | x << 16) & 0x1f0000ff0000ffull;
+    x = (x | x << 8) & 0x100f00f00f00f00full;
+    x = (x | x << 4) & 0x10c30c30c30c30c3ull;
+    x = (x | x << 2) & 0x1249249249249249ull;
+    key |= x << axis;
+  }
+  return key;
 }
 }
 ParticleFilter::ParticleFilter(Config config, std::shared_ptr<const Map> map)
@@ -82,11 +100,18 @@ double ParticleFilter::evaluate(const std::vector<Eigen::Vector3d> &points, Filt
     const auto query_started = timings ? detail::SteadyClock::now() : detail::SteadyClock::time_point{};
     queries_.resize(particles_.size() * points.size());
     // Adjacent GPU lanes traverse nearby parts of the map for the same scan
-    // point under different particle poses.
+    // point under different particle poses, and consecutive scan points follow
+    // a Morton curve so successive lane groups reuse the same map nodes.
+    std::vector<std::pair<uint64_t, size_t>> keys(points.size());
+    for (size_t j = 0; j < points.size(); ++j)
+      keys[j] = {morton(particles_.front().pose * points[j]), j};
+    std::sort(keys.begin(), keys.end());
+    slots_.resize(points.size());
+    for (size_t k = 0; k < keys.size(); ++k) slots_[keys[k].second] = k;
     #pragma omp parallel for schedule(static) num_threads(config_.num_threads)
     for (size_t j = 0; j < points.size(); ++j) {
       for (size_t i = 0; i < particles_.size(); ++i) {
-        auto &query = queries_[j * particles_.size() + i];
+        auto &query = queries_[slots_[j] * particles_.size() + i];
         query.head<3>() = (particles_[i].pose * points[j]).cast<float>();
         query.w() = 0;
       }
@@ -113,7 +138,7 @@ double ParticleFilter::evaluate(const std::vector<Eigen::Vector3d> &points, Filt
     if (gpu) {
       for (size_t j = 0; j < points.size(); ++j)
         // sqrt stays on CPU in float precision, as in the scalar map query.
-        add_distance(std::sqrt(squared_distances_[j * particles_.size() + i]));
+        add_distance(std::sqrt(squared_distances_[slots_[j] * particles_.size() + i]));
     } else {
       for (const auto &point : points)
         add_distance(map_->distance(p.pose * point, squared_limit));

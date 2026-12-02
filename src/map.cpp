@@ -33,7 +33,7 @@ struct Map::Impl {
     pcl::getMinMax3D(cloud, low, high);
     minimum = low.getVector3fMap().cast<double>();
     maximum = high.getVector3fMap().cast<double>();
-    index.build(cloud);
+    index.build(cloud, use_gpu ? detail::MapIndex::gpu_leaf_size : detail::MapIndex::cpu_leaf_size);
 #ifdef EMCL3D_ENABLE_VULKAN
     if (use_gpu) gpu = std::make_unique<detail::VulkanDistance>(index);
 #endif
